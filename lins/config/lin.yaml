@@ -1,0 +1,40 @@
+# Lin, Lim & Bard (2016), EJOR 251:715-726, applied to one TROTS patient.
+# Parameters marked [paper] are the values printed in Section 6 for instances P1/P2.
+model:
+  theta_u: 1.05      # [paper]
+  theta_l: 0.97      # [paper]
+  Lv: 0.94           # [paper] relative hard PTV floor
+  Uv: 1.15           # [paper] relative hard PTV ceiling
+  phi: 0.3           # [paper] for every OAR
+  lam_plus: 1.0      # [paper]
+  lam_minus: 1.0     # [paper]
+  lam_s: 1.0         # [paper]
+benders:
+  phase1_target: 0.95       # [paper] Fig. 1: stop phase 1 at W >= 0.95 W_LP
+  phase1_time_share: 0.5    # adaptation: paper has no cap; largest case used 140 of 300 min
+  eps_gap: 1.0e-4           # same stopping tolerance as the thesis runs
+heuristic:
+  keep_angles: 12           # [paper] 36 -> 12 angles (U* = 24); here U* = N - 12 = 11
+  lp_time_share: 0.7        # adaptation: leave time for the reduced IP
+  kmin: 1                   # [paper]
+  kmax: 3                   # [paper]
+  tau_share: 0.4            # [paper] tau = 2 h of 5 h, i.e. 40 % of the limit
+rowgen:                     # implementation device, exact (same as the thesis code)
+  seed_T: 1500
+  seed_O: 800
+  seed_H: 1500
+  add_T: 1500
+  add_O: 3000
+  add_H: 3000
+  viol_tol: 1.0e-7
+experiment:                 # same budget as the thesis campaign
+  pid: 107
+  match_thesis: true        # same L, U, hard limits, WL and Σb = n as the thesis runs (see README)
+  n_values: [3, 4, 5, 7, 9]
+  variants: [L3, L4, L1, L2, L0]
+  time_limit: 3600
+  cpu_fraction: 0.8         # thesis: solver.cpu_fraction -> 12 threads on 16
+  seed: 0
+  mip_gap: 1.0e-4           # thesis gurobi.monolithic.MIPGap
+  nodefile_start: 1.0       # thesis gurobi.monolithic.NodefileStart (GB)
+  soft_mem_limit_gb: 6.0    # 15 GB machine: a solve over this stops cleanly (status MEM_LIMIT) instead of being OOM-killed

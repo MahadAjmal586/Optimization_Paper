@@ -1,0 +1,35 @@
+# Whitelist: ignore everything, then allow only the code of bao_fmo and lins.
+# Data, results, logs, PDFs, report/, paper/, CLAUDE.md, .venv, .idea and
+# gurobi.lic all stay on disk but are never committed.
+
+# 1. ignore everything
+*
+
+# 2. let git look inside folders (files in them are still ignored)
+!*/
+
+# 3. allow the root gitignore file
+!/.gitignore
+!/README.md
+!/requirements.txt
+
+# 4. allow code + config + readme of bao_fmo and lins
+!/bao_fmo/README.md
+!/bao_fmo/src/*.py
+!/bao_fmo/tests/*.py
+!/bao_fmo/experiments/*.py
+!/bao_fmo/config/*.yaml
+
+!/lins/README.md
+!/lins/src/*.py
+!/lins/thesis_src/*.py
+!/lins/tests/*.py
+!/lins/experiments/*.py
+!/lins/experiments/*.sh
+!/lins/config/*.yaml
+
+# 5. never commit these, even inside the allowed folders
+__pycache__/
+*.pyc
+.pytest_cache/
+*.lic
