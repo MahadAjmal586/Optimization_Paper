@@ -50,6 +50,11 @@ log = logging.getLogger(__name__)
 FEASIBLE, INFEASIBLE, ERROR = "FEASIBLE", "INFEASIBLE", "ERROR"
 
 
+class TimeUp(RuntimeError):
+    """The run's wall-clock deadline passed during a subproblem (I-5). The caller stops the
+    run with status time_limit; the undecided b̄ is never turned into a cut."""
+
+
 @dataclass
 class SubResult:
     """Algorithm 2 output: status; (x, Φ, α, β, γ) if feasible; ray (α̂, β̂, γ̂) if infeasible."""
@@ -93,6 +98,21 @@ class Subproblem:
         self.order: dict[str, list[np.ndarray]] = {}
         self.n_solves = 0
         self.n_builds = 0
+        self.deadline: float | None = None     # time.perf_counter() value; None = no run deadline (I-5)
+
+    # ------------------------------------------------------------ deadline (I-5)
+    def _cap(self, lp) -> None:
+        """Give the next LP solve at most the time left before the run deadline."""
+        if self.deadline is None:
+            lp.set_time_limit(None)
+            return
+        rem = self.deadline - time.perf_counter()
+        if rem <= 0:
+            raise TimeUp("run deadline reached before a subproblem solve")
+        lp.set_time_limit(min(getattr(lp, "time_limit", float("inf")), rem))
+
+    def _expired(self) -> bool:
+        return self.deadline is not None and time.perf_counter() >= self.deadline
 
     # ------------------------------------------------------------ rows
     def _initial_rows(self) -> tuple[np.ndarray, np.ndarray]:
@@ -206,7 +226,10 @@ class Subproblem:
                               shape=(g_sel.size, nx + nA + nG))
             lp.add_block("L", E, "<=", self._link_rhs(b))
             lp.set_objective(np.r_[np.zeros(nx), np.ones(nA + nG)])
+            self._cap(lp)
             if lp.solve() != LP_OPTIMAL:
+                if self._expired():
+                    raise TimeUp("run deadline reached in the phase-1 LP")
                 return None
             yA, yG = np.zeros(cp.A.shape[0]), np.zeros(cp.G.shape[0])
             yA[rA], yG[rG] = lp.duals("A"), lp.duals("G")
@@ -227,8 +250,13 @@ class Subproblem:
         self.set_b(b)
         rounds, added_total, ladder = 0, 0, []
         while True:
+            self._cap(self.lp)
             st = self.lp.solve()
             rounds += 1
+            if st not in (LP_OPTIMAL, LP_INFEASIBLE) and self._expired():
+                if "fallback" in ladder:
+                    self.key = None             # a fallback build: rebuild with the primary parameters
+                raise TimeUp(f"run deadline reached in the subproblem LP ({st})")
             if st not in (LP_OPTIMAL, LP_INFEASIBLE) and not self.lp.has_ray() and "fallback" not in ladder:
                 log.info("subproblem status %s at b=%s: re-solving with the fallback parameters", st,
                          np.flatnonzero(b))

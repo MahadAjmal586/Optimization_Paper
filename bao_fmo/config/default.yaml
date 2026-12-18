@@ -51,8 +51,19 @@ model:
                                     # in b (tests/test_exact_cardinality.py); runs before 2026-11-07 18:40 used Σb ≤ n
   objective: mean                   # mean | inf_norm
   mu: 0.5                           # inf_norm weight (spec §2.6)
-  pf_source: uniform                # uniform | trots (spec §3.6)
+  pf_source: uniform                # uniform | trots | custom (spec §3.6; custom = G-1)
+  beamlet_bounds: false             # #1 per-beamlet bounds (true only in the V8 overlay)
   pf_uniform: 1.0
+  pf_custom:                        # G-1 clinical priorities (a modelling choice, used by V7c only).
+    Rectum: 1.0                     # TROTS file weights are NOT usable as PF: on 107 the bladder mean
+    Bladder: 1.0                    # weight is 1.9e-11 and the hips 0.002 (lexicographic wish-list
+    Anus: 0.5                       # weights, not priorities); see CHANGES_V7.md
+    "Hip (L)": 0.2
+    "Hip (R)": 0.2
+  high_dose:                        # G-2: + weight·PF_k·mean_v max(0, D_v − T_k)  (excess variables, LP)
+    enabled: false                  # off for the thesis model; V7c switches it on
+    threshold_Gy: {Rectum: 50.0, Bladder: 50.0}   # QUANTEC V50 level (config clinical.oar_vx)
+    weight: 2.0
 
 scaling:
   enabled: true                     # w' = w / WL (spec §5.2)
@@ -102,10 +113,54 @@ benders:
   warm_start_heuristics: true
   warm_start_all_beams: true        # valid bound cut from b̄ = all beams (η ≥ Φ(1) − gᵀb); src/benders.py::bound_cuts
   warm_start_leave_one_out: false   # + N cuts from b̄ = 1 − e_i (N extra subproblems)
+  all_beams_cache: true             # C-1 (2026-12-12): b̄ = 1 LP solved once offline, reused by every run (src/allbeams_cache.py)
   master_stall_limit: 3              # same b̄ returned this many times with gap > eps -> stop "stalled"
   lb_monotone_tol: 1.0e-7           # relative; LB decrease beyond this raises (trap 12)
   validate_every_cut: true          # §6.2 verify() on every cut (strict mode raises on failure)
   mw_lp_time_limit: 300.0           # per MW auxiliary LP (3.7.1)
+
+v7:                                 # improved Benders (src/benders_v7.py); see CHANGES_V7.md
+  workers: 4                        # beam sets evaluated in parallel (I-3); threads split evenly
+  pool_solutions: 8                 # master solution-pool candidates read per iteration (I-3)
+  swap_max_rank: 12                 # local search: swaps (drop rank r, add rank a) with r + a ≤ this
+  cover: true                       # I-1 beam-level covering cuts for infeasible beam sets
+  prune: true                       # I-2 incumbent pruning cuts
+  grow:                             # growth of T for I-1 / I-2
+    max_probes: 8                   # LP probes per grown set
+    time_limit: 90.0                # seconds per grown set
+    certify_margin: 1.0e-6          # Farkas value (unit-norm ray) / relative bound margin for no-LP additions
+  pareto:                           # I-4 Sherali–Lunday cut: subproblem at b̄ + μ b⁰
+    enabled: true
+    mu: 1.0e-3
+    time_limit: 30.0                # per Pareto LP; on timeout only the classical cut is used
+    first_time_limit: 120.0         # first (cold) Pareto LP; later ones are warm-started (RHS change only)
+    max_fail: 3                     # switched off after this many consecutive failures
+  start_lp_rounding: true           # G-4 Lin-style LP rounding start
+  start_backward_greedy: true       # G-4 backward greedy elimination start
+
+v7c:                                # V7c = V7 on the clinically weighted objective (G-1 + G-2 + evenness)
+  model:                            # deep-merged into the config for V7c runs only
+    pf_source: custom
+    objective: inf_norm             # + μ·max_j |D_j − PD| (PTV evenness, spec §2.6)
+    mu: 0.1
+    high_dose: {enabled: true}
+
+v8:                                 # V8 = V7 + #1 + #2 (CHANGES_LOG.md Part C); same model, same optimum
+  overlay:                          # deep-merged into the config for V8 runs only
+    model:
+      beamlet_bounds: true          # #1: u_v = min(1, min_r q_r / G_rv) (compact.beamlet_bounds)
+  coverage:                         # #2: target coverage cuts in the master (cuts.coverage_cuts)
+    max_rows: 500                   # hardest target rows kept (smallest best-case coverage with n beams)
+
+polish:                             # G-3 second-stage LP for the final beams (src/polish.py)
+  variants: [V7, V7c, V8]               # applied after these variants; reported with prefix pol_
+  rel_tol: 0.01                     # Φ may rise by at most 1 %
+  threshold_Gy: {Rectum: 50.0, Bladder: 50.0}
+  even_weight: 0.2                  # weight of the PTV dose range (Gy) against the mean excess (Gy)
+  time_limit: 600.0
+  max_rounds: 40
+  max_add: 2000
+  viol_tol: 1.0e-7
 
 monolithic:                         # V0, (3.3.1)
   time_limit: 3600
@@ -138,7 +193,7 @@ subproblem_rowgen:                 # exact row generation inside the subproblem 
 
 solver:
   backend: gurobi                   # gurobi | cplex  (parameters in the section of the same name)
-  cpu_fraction: 0.8                 # threads = floor(cpu_fraction * #CPUs), for either backend
+  cpu_fraction: 1.0                 # all cores (uog-serv; server-only setting)
   seed: 0
 
 gurobi:                             # Gurobi parameter names; same roles as the cplex section
@@ -212,7 +267,7 @@ clinical:                           # src/clinical.py — plan screening criteri
 
 experiments:                        # M9 grid (experiments/run_all.py); spec §7.2
   patients: [107, 101, 102, 301, 304, 203]   # the calibrated patients, smallest first
-  variants: [V0, V1, V2, V3, V4, V5, V6]
+  variants: [V0, V1, V2, V3, V4, V5, V6, V7, V7c]
   n_values: [3, 4, 5, 7, 9]
   repeats: 1                        # spec asks for 3 (timing variance); 1 until the budget is agreed
   time_limit: 3600

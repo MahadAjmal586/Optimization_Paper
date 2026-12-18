@@ -17,6 +17,7 @@ on an UNKNOWN b̄ could remove a feasible point); LB must never decrease (trap 1
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections import Counter
@@ -25,12 +26,13 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import iis
+from .allbeams_cache import all_beams
 from .compact import Compact
 from .cuts import Cut, feasibility_cut, integer_optimality_cut, no_good_cut, optimality_cut
 from .dual_lp import mw_auxiliary
 from .master import Master, MasterInfeasible
 from .metrics import equispaced_beams
-from .subproblem import ERROR, FEASIBLE, INFEASIBLE, Subproblem
+from .subproblem import ERROR, FEASIBLE, INFEASIBLE, Subproblem, TimeUp
 from .validity import CutRegistry, CutValidityError, verify
 
 log = logging.getLogger(__name__)
@@ -42,6 +44,13 @@ VARIANTS: dict[str, dict] = {
     "V4": {"mis": True, "mw": True, "mw_variant": "magnanti_wong"},
     "V5": {"mis": True, "mw": True, "mw_variant": "magnanti_wong", "lazy": True},
     "V6": {"mis": True, "mw": True, "mw_variant": "papadakos"},
+    # V7: improved search (src/benders_v7.py): covering + pruning cuts, parallel evaluation,
+    # local search, cheap Pareto cuts. V7c: V7 on the clinically weighted objective (config v7c).
+    "V7": {"mis": False, "mw": False, "mw_variant": None, "improved": True},
+    "V7c": {"mis": False, "mw": False, "mw_variant": None, "improved": True, "clinical_objective": True},
+    # V8: V7 + per-beamlet bounds u_v (#1, config v8.model.beamlet_bounds) + target coverage
+    # cuts in the master (#2). Same model (3.3.1), same feasible set, same optimum (CHANGES_LOG.md Part C).
+    "V8": {"mis": False, "mw": False, "mw_variant": None, "improved": True, "overlay": "v8", "coverage": True},
 }
 
 
@@ -90,6 +99,30 @@ class Benders:
         self.times: Counter = Counter()
         self.feas_support: list[int] = []
         self.history: list[dict] = []
+        self.t0 = time.perf_counter()
+        self.deadline: float | None = None       # I-5: every LP / IIS / MW step is capped by it
+
+    # ------------------------------------------------------------------ deadline (I-5)
+    def _start_clock(self, time_limit: float) -> None:
+        self.t0 = time.perf_counter()
+        self.deadline = self.t0 + float(time_limit)
+        for s in (self.sub, self.core_sub):
+            if s is not None:
+                s.deadline = self.deadline
+
+    def _remaining(self) -> float:
+        return float("inf") if self.deadline is None else self.deadline - time.perf_counter()
+
+    def _capped_cfg(self, key: str) -> dict:
+        """cfg with benders[key] (an inner time limit) cut to the time left in the run."""
+        rem = self._remaining()
+        if rem <= 0:
+            raise TimeUp(f"run deadline reached before {key}")
+        if rem >= self.bc[key]:
+            return self.cfg
+        cfg = copy.copy(self.cfg)
+        cfg["benders"] = {**self.bc, key: rem}
+        return cfg
 
     # ------------------------------------------------------------------ verification
     def _verify(self, cut: Cut, ctx: dict) -> bool:
@@ -114,7 +147,7 @@ class Benders:
                                          "phi": r.phi, "dual_optimal": True})
         if self.v["mw"] and self.v["mw_variant"] == "magnanti_wong":
             res = mw_auxiliary(self.cp, np.flatnonzero(self.sub.active["A"]), np.flatnonzero(self.sub.active["G"]),
-                               r.b, self.b0, r.phi, self.cfg)
+                               r.b, self.b0, r.phi, self._capped_cfg("mw_lp_time_limit"))
             self.times["mw"] += res.time
             if res.ok:
                 mw = optimality_cut(self.cp, res.alpha, res.beta, res.gamma, r.b, "opt_mw", st,
@@ -132,6 +165,7 @@ class Benders:
         if self.v["mw"] and self.v["mw_variant"] == "papadakos":
             if self.core_sub is None:
                 self.core_sub = Subproblem(self.cp, self.cfg)
+                self.core_sub.deadline = self.deadline
             t = time.perf_counter()
             rc = self.core_sub.solve(self.b0)
             self.times["mw"] += time.perf_counter() - t
@@ -156,10 +190,11 @@ class Benders:
         ok_cl = self._verify(classical, {"alpha": r.alpha, "beta": r.beta, "gamma": r.gamma})
         if self.v["mis"]:
             t = time.perf_counter()
+            icfg = self._capped_cfg("iis_time_limit")
             if self.bc["iis_path"] == "B":
-                res = iis.path_b(self.sub, r.b, self.cfg)
+                res = iis.path_b(self.sub, r.b, icfg)
             else:
-                res = iis.path_a(self.cp, r.b, r.alpha, r.beta, r.gamma, self.cfg)
+                res = iis.path_a(self.cp, r.b, r.alpha, r.beta, r.gamma, icfg)
             self.times["iis"] += time.perf_counter() - t
             if res.ok:
                 c2 = feasibility_cut(self.cp, res.alpha, res.beta, res.gamma, r.b, "feas_iis", st,
@@ -243,7 +278,10 @@ class Benders:
         st = self.vc["support_tol"]
         for b in cands:
             t = time.perf_counter()
-            r = self.sub.solve(b)
+            if b.sum() == self.cp.N:      # C-1: all-beams LP from the offline cache (src/allbeams_cache.py)
+                r = all_beams(self.sub, self.cp, self.cfg, self.counts)
+            else:
+                r = self.sub.solve(b)
             self.times["sub"] += time.perf_counter() - t
             self.counts["bound_subproblems"] += 1
             if r.status != FEASIBLE:          # an infeasible superset gives no bound; logged
@@ -278,7 +316,8 @@ class Benders:
         bc = self.bc
         time_limit = bc["time_limit"] if time_limit is None else time_limit
         iter_limit = bc["iter_limit"] if iter_limit is None else iter_limit
-        t0 = time.perf_counter()
+        self._start_clock(time_limit)
+        t0 = self.t0
         status, it, stalls = "time_limit", 0, 0
         try:
             if bc["warm_start_heuristics"]:
@@ -301,6 +340,10 @@ class Benders:
                         raise RuntimeError("master infeasible although a feasible b is known: a cut is invalid")
                     self.LB = np.inf
                     break
+                except RuntimeError as e:          # master stopped by the deadline (I-5)
+                    if self._remaining() > 0:
+                        raise
+                    raise TimeUp("run deadline reached in the master") from e
                 dt_master = time.perf_counter() - tm
                 self.times["master"] += dt_master
                 if lb < self.LB - bc["lb_monotone_tol"] * max(1.0, abs(self.LB)):
@@ -325,6 +368,10 @@ class Benders:
                 cuts = self.evaluate(b, "master")
                 self._log_iter(it, b, cuts, {"master": dt_master, **{k_: self.times[k_] - ts.get(k_, 0.0)
                                                                     for k_ in ("sub", "iis", "mw")}})
+        except TimeUp as e:                         # I-5: stop cleanly at the deadline
+            log.info("time limit reached: %s", e)
+            self.counts["stopped_by_deadline"] += 1
+            status = "time_limit"
         finally:
             self.times["total"] = time.perf_counter() - t0
             self.master.dispose()
@@ -344,7 +391,8 @@ class Benders:
         kinds = "+".join(c.kind for c in cuts) or "-"
         sup = "+".join(str(c.support_size) for c in cuts if not c.is_optimality) or "-"
         rec = {"iter": it, "LB": self.LB, "UB": self.UB, "gap": self._gap(), "cut": kinds, "support": sup,
-               "beams": " ".join(str(i + 1) for i in _key(b)), **{f"t_{k}": v for k, v in dt.items()}}
+               "beams": " ".join(str(i + 1) for i in _key(b)), "t_elapsed": time.perf_counter() - self.t0,
+               **{f"t_{k}": v for k, v in dt.items()}}
         self.history.append(rec)
         log.info("%4d | LB %.6g | UB %.6g | gap %.2e | %s | support %s | t_master %.2f t_sub %.1f "
                  "t_iis %.1f t_mw %.1f | beams %s", it, self.LB, self.UB, rec["gap"], kinds, sup,
@@ -400,7 +448,8 @@ class LazyBenders(Benders):
         bc = self.bc
         time_limit = bc["time_limit"] if time_limit is None else time_limit
         iter_limit = bc["iter_limit"] if iter_limit is None else iter_limit
-        t0 = time.perf_counter()
+        self._start_clock(time_limit)
+        t0 = self.t0
         m, gp = _gurobi_model(self.cfg, "master", "master_lazy")
         m.Params.LazyConstraints = 1
         m.Params.TimeLimit = time_limit
@@ -411,16 +460,24 @@ class LazyBenders(Benders):
         if self.exact:
             m.addConstr(gp.quicksum(self._bvars) >= self.n)
         status = "time_limit"
-        state = {"it": 0, "error": None}
+        state = {"it": 0, "error": None, "timeup": False}
         try:
             if bc["warm_start_heuristics"]:
-                self.warm_start()
+                try:
+                    self.warm_start()
+                except TimeUp:
+                    state["timeup"] = True
+            m.Params.TimeLimit = max(self._remaining(), 0.0)
             for c in self.master.pending:        # warm-start cuts enter as ordinary rows
                 m.addConstr(self._expr(gp, c) >= c.constant)
             self.master.pending.clear()
 
             def callback(model, where):
-                if where != gp.GRB.Callback.MIPSOL or state["error"] is not None:
+                if where != gp.GRB.Callback.MIPSOL or state["error"] is not None or state["timeup"]:
+                    return
+                if self._remaining() <= 0:           # I-5: never start an evaluation after the deadline
+                    state["timeup"] = True
+                    model.terminate()
                     return
                 try:
                     b = np.round(np.asarray(model.cbGetSolution(self._bvars), float))
@@ -448,15 +505,26 @@ class LazyBenders(Benders):
                             c = self.repeat_cut(b)
                             self.master.cuts.append(c)
                             model.cbLazy(self._expr(gp, c) >= c.constant)
+                except TimeUp:                       # I-5: deadline inside an evaluation
+                    state["timeup"] = True
+                    model.terminate()
                 except Exception as e:  # surfaced after optimize(); never swallowed
                     state["error"] = e
                     model.terminate()
 
-            m.optimize(callback)
+            if not state["timeup"]:
+                m.optimize(callback)
             if state["error"] is not None:
                 raise state["error"]
             S = gp.GRB.Status
-            if m.Status == S.INFEASIBLE:
+            if state["timeup"]:
+                self.counts["stopped_by_deadline"] += 1
+                if m.SolCount or m.Status != S.LOADED:
+                    try:
+                        self.LB = max(self.LB, min(float(m.ObjBound), self.UB))
+                    except gp.GurobiError:
+                        pass
+            elif m.Status == S.INFEASIBLE:
                 if np.isfinite(self.UB):
                     raise RuntimeError("master infeasible although a feasible b is known: a cut is invalid")
                 status, self.LB = "infeasible_instance", np.inf
@@ -482,7 +550,10 @@ class LazyBenders(Benders):
 
 
 def make_benders(cp: Compact, cfg: dict, n: int, variant: str) -> Benders:
-    """The Benders object for a variant (V5 → single-tree LazyBenders)."""
+    """The Benders object for a variant (V5 → single-tree LazyBenders, V7/V7c → ImprovedBenders)."""
+    if VARIANTS[variant].get("improved"):
+        from .benders_v7 import ImprovedBenders
+        return ImprovedBenders(cp, cfg, n, variant)
     cls = LazyBenders if VARIANTS[variant].get("lazy") else Benders
     return cls(cp, cfg, n, variant)
 

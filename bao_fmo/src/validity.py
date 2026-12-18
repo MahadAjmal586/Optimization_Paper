@@ -161,6 +161,55 @@ def verify(cut, context: dict, vcfg: dict) -> tuple[bool, dict]:
         o1, d1 = check_no_good(cut, bbar, vcfg["feas_tol"])
         ok &= o1
         diag.update(d1)
+    elif cut.kind == "feas_cover":
+        # T must be certified infeasible by a Farkas ray checked on the FULL system at b = 1_T,
+        # and b̄ ⊆ T (the cut removes the evaluated point)
+        T = np.zeros(cp.N)
+        T[cut.provenance["T"]] = 1.0
+        o1, d1 = check_farkas(cp, T, context["alpha"], context["beta"], context["gamma"],
+                              vcfg["feas_tol"], vcfg["farkas_margin"])
+        o2 = cut.value(bbar) > 0.5 and bool(np.all((cut.g == 0) | (cut.g == 1)))
+        ok &= o1 and o2
+        diag.update(d1)
+        diag["removes_bbar"] = o2
+    elif cut.kind == "prune":
+        # Φ(b) ≥ src(b) ≥ src(1_T) ≥ θ for every b ⊆ T, where src is a VALID optimality cut
+        # (dual feasible, verified here) with g ≥ 0, so src(b) is non-increasing in b.
+        src = context["source_cut"]
+        T = np.zeros(cp.N)
+        T[cut.provenance["T"]] = 1.0
+        o1, d1 = check_dual_feasible(cp, context["alpha"], context["beta"], context["gamma"], vcfg["feas_tol"])
+        theta = float(context["theta"])
+        bound_T = src.value(T)
+        o2 = bool(np.all(src.g >= -vcfg["feas_tol"])) and bound_T >= theta - vcfg["registry_tol"] * max(1.0, abs(theta))
+        ok &= o1 and o2
+        diag.update(d1)
+        diag.update({"bound_T": bound_T, "theta": theta})
+        reg = context.get("registry")
+        if reg is not None:                 # only points that could still beat θ must survive
+            Bf, ph = reg.feasible()
+            keep = ph < theta - vcfg["registry_tol"] * max(1.0, abs(theta))
+            vals = cut.constant - Bf[keep] @ cut.g if keep.any() else np.zeros(0)
+            o3 = bool(np.all(vals <= vcfg["registry_tol"]))
+            ok &= o3
+            diag["registry"] = {"n_points": int(keep.sum()), "ok": o3}
+            context = {**context, "registry": None}
+    elif cut.kind == "feas_coverage":
+        # V8 (#2): multipliers α = e_j, β = 0, γ = A_j (gated) must be a valid Farkas-type
+        # certificate (Aᵀα − Gᵀβ − γ ≤ 0, nonnegative), and the stored cut must equal it.
+        j = int(cut.provenance["row"])
+        alpha = np.zeros(cp.A.shape[0])
+        alpha[j] = 1.0
+        gamma = np.asarray(cp.A[j].todense()).ravel()[cp.gated]
+        red = float(np.max(cp.reduced_lhs(alpha, np.zeros(cp.G.shape[0]), gamma), initial=-np.inf))
+        o1 = red <= vcfg["feas_tol"] and float(np.min(gamma, initial=0.0)) >= 0
+        d1 = {"ray_viol": red}
+        hj = float(cp.h[j])
+        o2 = hj > 0 and abs(cut.constant - 1.0) <= vcfg["feas_tol"] and \
+            np.allclose(cut.g, cp.beam_coef(gamma) / hj, rtol=1e-9, atol=1e-12)
+        ok &= o1 and bool(o2)
+        diag.update(d1)
+        diag["matches_row"] = bool(o2)
     elif cut.kind == "cardinality":
         o1, d1 = check_cardinality_cut(np.flatnonzero(bbar), cp.N, context["n"], context["is_feasible"])
         ok &= o1

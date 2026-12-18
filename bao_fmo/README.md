@@ -109,6 +109,10 @@ lower bound must never decrease; the run stops with an error if it does.
     The consistency check stopped that run (status FAILED in `runs.csv`) instead of
     reporting a wrong optimum.
 
+13. **All-beams LP solved once offline (C-1).** The Φ(1) of item 10 is computed once per
+    patient (`experiments/precompute_all_beams.py`) and reused by every run; the time is
+    reported separately. Full list of every change vs. the thesis: **`CHANGES_LOG.md`**.
+
 ## 4. Clinical screening of every plan
 
 A plan meets the model's hard constraints by construction. `src/clinical.py` additionally

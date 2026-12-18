@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import os
 from functools import reduce
 
@@ -42,7 +43,11 @@ def backend_name(cfg: dict) -> str:
 
 
 def n_threads(cfg: dict) -> int:
-    """Threads given to the solver: floor(cpu_fraction · #CPUs), at least 1."""
+    """Threads given to the solver: floor(cpu_fraction · #CPUs), at least 1.
+    `solver.threads_override` (set per worker by V7's parallel evaluation) wins when present."""
+    ov = cfg["solver"].get("threads_override")
+    if ov:
+        return int(ov)
     return max(1, math.floor(cfg["solver"]["cpu_fraction"] * (os.cpu_count() or 1)))
 
 
@@ -104,7 +109,7 @@ def MIP(cfg: dict, role: str, lb, ub, integer, name: str = "mip"):
 
 
 # =========================================================================== Gurobi
-_GRB_ENV = None
+_GRB_LOCAL = threading.local()
 
 
 def _import_gurobi():
@@ -116,15 +121,16 @@ def _import_gurobi():
 
 
 def _gurobi_env():
-    """One silent Gurobi environment per process (the licence is checked once)."""
-    global _GRB_ENV
-    if _GRB_ENV is None:
+    """One silent Gurobi environment per thread (Gurobi environments are not thread-safe;
+    V7 evaluates subproblems in worker threads, each with its own environment)."""
+    env = getattr(_GRB_LOCAL, "env", None)
+    if env is None:
         gp = _import_gurobi()
         env = gp.Env(empty=True)
         env.setParam("OutputFlag", 0)
         env.start()
-        _GRB_ENV = env
-    return _GRB_ENV
+        _GRB_LOCAL.env = env
+    return env
 
 
 def _gurobi_model(cfg: dict, role: str, name: str):
@@ -301,9 +307,19 @@ class GurobiMIP:
         else:
             status = f"OTHER:gurobi_{_grb_status_name(self.gp, st)}"
         has_x = self.m.SolCount > 0
+        self.status = status
         return {"status": status, "x": np.asarray(self.x.X, float) if has_x else None,
                 "obj": float(self.m.ObjVal) if has_x else float("inf"),
                 "bound": float(self.m.ObjBound) if status != INFEASIBLE else float("inf")}
+
+    def pool(self, k: int) -> list[np.ndarray]:
+        """Up to k solutions from Gurobi's solution pool of the last solve (best first).
+        Used by V7 to evaluate several master proposals per iteration (I-3)."""
+        out = []
+        for i in range(min(int(k), int(self.m.SolCount))):
+            self.m.Params.SolutionNumber = i
+            out.append(np.asarray(self.x.Xn, float))
+        return out
 
     def dispose(self) -> None:
         self.m.dispose()

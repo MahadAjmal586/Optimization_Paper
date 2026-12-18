@@ -45,15 +45,29 @@ class LinData:
         return w
 
 
-def from_arrays(T_abs, oars, pd, beam_of_col, N, p, hard=None, WL=None) -> LinData:
+def from_arrays(T_abs, oars, pd, beam_of_col, N, p, hard=None, WL=None, target2=None) -> LinData:
     """T_abs: PTV dose matrix; oars: list of OAR dose matrices; pd: prescription (Gy).
     hard: optional list of (dose matrix, max dose in Gy), imposed as hard rows D <= limit.
-    WL: optional physical cap on every beamlet, so M_ab = min(U_v / max d, WL)."""
+    WL: optional physical cap on every beamlet, so M_ab = min(U_v / max d, WL).
+    target2: optional second target (dose matrix, lower Gy, upper Gy) of the two-target
+      patients (2xx), imposed as hard rows lower <= D <= upper, exactly as in the thesis model
+      (its own band [L_2 PD_2, U_2 PD_2]); Lin's objective still uses the primary PTV only.
+      Its lower rows are stored as -D <= -lower in H."""
     T = np.asarray(T_abs, float) / pd
-    kept = np.flatnonzero(T.max(axis=0) > 0)                 # Section 3, first reduction
-    M = p["Uv"] / T[:, kept].max(axis=0)
+    reach = T.max(axis=0)
+    with np.errstate(divide="ignore"):
+        Mall = np.where(reach > 0, p["Uv"] / np.where(reach > 0, reach, 1.0), np.inf)
+        if target2 is not None:
+            A2 = np.asarray(target2[0], float)
+            r2 = A2.max(axis=0)
+            Mall = np.minimum(Mall, np.where(r2 > 0, target2[2] / np.where(r2 > 0, r2, 1.0), np.inf))
+            reach = np.maximum(reach, r2)
+    kept = np.flatnonzero(reach > 0)                         # Section 3, first reduction (any target)
+    M = Mall[kept]
     if WL is not None:
         M = np.minimum(M, WL)
+    if not np.all(np.isfinite(M)):
+        raise ValueError("a kept beamlet has no finite cap (give WL)")
     Ts = sp.csr_matrix(T[:, kept] * M)
     blocks, weights = [], []
     for A in oars:
@@ -62,6 +76,9 @@ def from_arrays(T_abs, oars, pd, beam_of_col, N, p, hard=None, WL=None) -> LinDa
         blocks.append(sp.csr_matrix(B[keep]))
         weights.append(np.full(int(keep.sum()), 1.0 / A.shape[0]))
     H, hq = None, None
+    hard = list(hard or [])
+    if target2 is not None:
+        hard.append((target2[0], target2[2]))                # second-target upper band
     if hard:
         hb, hr = [], []
         for A, limit in hard:
@@ -69,6 +86,10 @@ def from_arrays(T_abs, oars, pd, beam_of_col, N, p, hard=None, WL=None) -> LinDa
             keep = B.sum(axis=1) > limit / pd                # cannot exceed the limit otherwise (x <= 1)
             hb.append(sp.csr_matrix(B[keep]))
             hr.append(np.full(int(keep.sum()), limit / pd))
+        if target2 is not None:                              # second-target lower band: -D <= -lower
+            B = np.asarray(target2[0], float)[:, kept] / pd * M
+            hb.append(sp.csr_matrix(-B))
+            hr.append(np.full(B.shape[0], -target2[1] / pd))
         H, hq = sp.vstack(hb, format="csr"), np.concatenate(hr)
     return LinData(Ts, sp.vstack(blocks, format="csr"), np.concatenate(weights),
                    np.asarray(beam_of_col)[kept], N, M, kept, T.shape[1], p, H, hq)

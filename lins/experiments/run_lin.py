@@ -41,23 +41,32 @@ THESIS_RUNS = ROOT.parent / "bao_fmo" / "experiments" / "results" / "runs.csv"
 
 def lin_data(raw, cl, tcfg):
     """Lin's model on the thesis instance: with match_thesis, same target band, hard max-dose
-    limits, beamlet cap WL and Σb = n; Lin's objective and algorithms are unchanged."""
-    A, pd_t = raw.targets["PTV"]
-    p, hard, WL = dict(cl["model"]), None, None
+    limits, beamlet cap WL and Σb = n; Lin's objective and algorithms are unchanged.
+    Two-target patients (2xx): the second target gets the thesis band as hard rows."""
+    tnames = list(raw.targets)
+    A, pd_t = raw.targets[tnames[0]]
+    p, hard, WL, t2 = dict(cl["model"]), None, None, None
     if cl["experiment"]["match_thesis"]:
         cal = calibration_row(cl["experiment"]["pid"])
+        if len(tnames) > 1:
+            L_2, _ = model_L(cal, tcfg, "_2")
+            A2, pd2 = raw.targets[tnames[1]]
+            U_2 = tcfg["model"]["U_2"] if tcfg["model"]["U_2"] is not None else raw.ptv_max / pd2
+            t2 = (A2, L_2 * pd2, U_2 * pd2)
         L, _ = model_L(cal, tcfg)
         U = raw.ptv_max / pd_t
         p.update(Lv=L, Uv=U, theta_u=min(p["theta_u"], U), theta_l=max(p["theta_l"], L),
                  exact_cardinality=bool(tcfg["model"]["exact_cardinality"]))
         hard, WL = list(raw.oars.values()) + list(raw.extra_max.values()), float(cal["WL"])
-    return from_arrays(A, [B for B, _ in raw.oars.values()], pd_t, raw.beam_of_col, raw.N, p, hard, WL)
+    if len(tnames) > 1 and t2 is None:
+        raise ValueError("two-target patient needs match_thesis (second-target band)")
+    return from_arrays(A, [B for B, _ in raw.oars.values()], pd_t, raw.beam_of_col, raw.N, p, hard, WL, t2)
 
 
 def thesis_sub(tp, tcfg, pid):
     cal = calibration_row(pid)
     L, _ = model_L(cal, tcfg)
-    inst = get_instance(tp, tcfg, L, float(cal["WL"]), None)
+    inst = get_instance(tp, tcfg, L, float(cal["WL"]), model_L(cal, tcfg, "_2")[0])
     return ThesisSub(build_compact(inst, tcfg), tcfg), inst
 
 
@@ -109,6 +118,9 @@ def one(variant, n, d, raw, tp, cl, tcfg, res, tl, out_csv, log):
 def compare(cl, tcfg, res, log):
     runs = pd.read_csv(RESULTS / "runs.csv")
     runs = runs[~runs.status.astype(str).str.startswith("FAILED")]
+    for c in ("thesis_phi_at_beams", "thesis_status_at_beams", "clin_pass", "voxels_over_limits", "beams"):
+        if c not in runs:                        # no run found a plan, so these were never written (patient 301)
+            runs[c] = float("nan")
     th = pd.read_csv(THESIS_RUNS)
     th = th[(th.pid == cl["experiment"]["pid"]) & (th.cardinality == "eq")]
     tp = open_patient(cl["experiment"]["pid"], tcfg)
@@ -138,7 +150,7 @@ def compare(cl, tcfg, res, log):
                          time_s=r.t_wall, beams=r.beams))
     df = pd.DataFrame(rows).sort_values(["n", "source", "method"])
     df.to_csv(RESULTS / "comparison.csv", index=False)
-    lines = ["# Lin et al. (2016) vs thesis methods, patient 107", "",
+    lines = [f"# Lin et al. (2016) vs thesis methods, patient {cl['experiment']['pid']}", "",
              "Same patient, machine, threads and 1-hour budget. Lower objective is better.", "",
              "`thesis_objective` is Φ at the chosen beams under the thesis's hard limits; `inf` means those beams "
              "are infeasible for the thesis model. `lin_objective` is Lin's (2a) at the chosen beams.", ""]
@@ -158,8 +170,16 @@ def main():
     ap.add_argument("--time-limit", type=float)
     ap.add_argument("--threads", type=int, help="testing only; the campaign uses the thesis thread count")
     ap.add_argument("--out", help="testing only; alternative CSV")
+    ap.add_argument("--patient", type=int, help="patient id (default: config experiment.pid); results of "
+                    "any patient other than 107 go to experiments/results/patient_<pid>/")
     a = ap.parse_args()
     cl = yaml.safe_load(open(ROOT / "config" / "lin.yaml"))
+    if a.patient is not None:
+        cl["experiment"]["pid"] = a.patient
+    global RESULTS
+    if int(cl["experiment"]["pid"]) != 107:          # 107 keeps its original location
+        RESULTS = ROOT / "experiments" / "results" / f"patient_{cl['experiment']['pid']}"
+        RESULTS.mkdir(parents=True, exist_ok=True)
     tcfg = load_config()
     res = Res(cl["experiment"], a.threads)
     log = setup_logging(tcfg, "run_lin")

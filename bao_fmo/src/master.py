@@ -66,5 +66,12 @@ class Master:
         eta = max([0.0] + [c.value(b) for c in self.cuts if c.is_optimality])
         return b, eta, min(r["obj"], r["bound"]) if np.isfinite(r["bound"]) else r["obj"]
 
+    def pool(self, k: int) -> list[np.ndarray]:
+        """Other solutions of the last master solve (Gurobi solution pool; V7, I-3). Every one
+        satisfies all cuts; they are candidates, not bounds."""
+        if not hasattr(self.mip, "pool"):
+            return []
+        return [np.round(x[: self.N]) for x in self.mip.pool(k)[1:]]
+
     def dispose(self) -> None:
         self.mip.dispose()

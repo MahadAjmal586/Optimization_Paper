@@ -14,6 +14,7 @@ Output: experiments/results/runs.csv (append-only, one row per run),
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import datetime as dt
 import gc
@@ -34,6 +35,8 @@ from src.instance import get_instance, load_raw_dose  # noqa: E402
 from src.lp_backend import check_backend  # noqa: E402
 from src.metrics import plan_metrics  # noqa: E402
 from src.monolithic import solve_monolithic  # noqa: E402
+from src.polish import polish  # noqa: E402
+from src.instance import objective_vector  # noqa: E402
 from src.report import append_csv, calibration_row, model_L, provenance  # noqa: E402
 from src.trots_loader import open_patient  # noqa: E402
 
@@ -51,13 +54,37 @@ def instance_record(inst, cp) -> dict:
             "rows_A": cp.A.shape[0], "rows_G": cp.G.shape[0], "sampled": inst.sampled}
 
 
-def run_one(pid: int, variant: str, n: int, cfg: dict, time_limit: float, repeat: int, log) -> dict:
+def deep_merge(base: dict, over: dict) -> dict:
+    """Recursive dict update (V7c config overrides)."""
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            deep_merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+def variant_config(cfg: dict, variant: str) -> dict:
+    """The config a variant runs with: V7c deep-merges config `v7c` (G-1 + G-2 objective),
+    V8 deep-merges config `v8` (per-beamlet bounds)."""
+    if variant in VARIANTS and VARIANTS[variant].get("clinical_objective"):
+        return deep_merge(copy.deepcopy(cfg), cfg["v7c"])
+    if variant in VARIANTS and VARIANTS[variant].get("overlay"):
+        return deep_merge(copy.deepcopy(cfg), cfg[VARIANTS[variant]["overlay"]].get("overlay", {}))
+    return cfg
+
+
+def run_one(pid: int, variant: str, n: int, cfg: dict, time_limit: float, repeat: int, log,
+            runs_csv: str = RUNS) -> dict:
     """Solve one (patient, variant, n) and return the §7.3 record (also appended to runs.csv)."""
+    cfg = variant_config(cfg, variant)
     card = "eq" if cfg["model"]["exact_cardinality"] else "le"
     run_id = f"{pid}_{variant}_n{n}{card}_r{repeat}_{dt.datetime.now():%Y%m%d%H%M%S}"
     rec: dict = {"run_id": run_id, "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
                  "dataset": "Prostate_VMAT", "pid": pid, "variant": variant, "n": n, "repeat": repeat,
                  "time_limit": time_limit, "objective_mode": cfg["model"]["objective"],
+                 "pf_source": cfg["model"]["pf_source"],
+                 "high_dose": bool((cfg["model"].get("high_dose") or {}).get("enabled")),
                  "cardinality": "eq" if cfg["model"]["exact_cardinality"] else "le"}
     t0 = time.perf_counter()
     try:
@@ -97,6 +124,17 @@ def run_one(pid: int, variant: str, n: int, cfg: dict, time_limit: float, repeat
                     w.writeheader()
                     w.writerows(r.history)
             x, b = r.x, r.b
+            if variant in cfg["polish"]["variants"] and x is not None:     # G-3, after the timed run
+                subs = [bd.sub] + list(getattr(bd, "workers", []))
+                active = {k: np.logical_or.reduce([s_.active[k] for s_ in subs]) for k in ("A", "G")}
+                pol_raw = load_raw_dose(tp, cfg)
+                pr = polish(cp, pol_raw, b, x, r.UB, cfg, active)
+                del pol_raw
+                rec.update(pol_status=pr["status"], pol_time=pr["time"], pol_rounds=pr["rounds"],
+                           pol_phi=pr.get("phi"), pol_secondary=pr.get("secondary"))
+                x_pol = pr["x"] if pr["ok"] else None
+            else:
+                x_pol = None
         if b is not None:
             sel = np.flatnonzero(b > 0.5)
             rec["beams"] = " ".join(str(i + 1) for i in sel)
@@ -111,6 +149,14 @@ def run_one(pid: int, variant: str, n: int, cfg: dict, time_limit: float, repeat
             plan_dir = resolve(PLAN_DIR)
             plan_dir.mkdir(parents=True, exist_ok=True)
             np.save(plan_dir / f"{run_id}.npy", w)          # fluence for the DVH figure (§7.4 fig. 6)
+            uni = {k: 1.0 for k in raw.oars}
+            rec["phi_thesis_full"] = float(objective_vector(raw.oars, uni) @ w)   # thesis Φ (uniform PF)
+            if variant != "V0" and x_pol is not None:                          # G-3 polished plan
+                wp = x_pol[: raw.n_w] * (float(cal["WL"]) if cfg["scaling"]["enabled"] else 1.0)
+                rec.update(plan_metrics(raw, wp, cfg, prefix="pol_"))
+                rec.update(clinical_check(raw, wp, cfg, prefix="pol_"))
+                rec["pol_phi_thesis_full"] = float(objective_vector(raw.oars, uni) @ wp)
+                np.save(plan_dir / f"{run_id}_polished.npy", wp)
             ref = raw.solutions.get("solutionX")
             if ref is not None:
                 rec.update(plan_metrics(raw, ref, cfg, prefix="ref_"))
@@ -122,7 +168,7 @@ def run_one(pid: int, variant: str, n: int, cfg: dict, time_limit: float, repeat
         log.error("run %s failed:\n%s", run_id, traceback.format_exc())
     rec["t_wall"] = time.perf_counter() - t0
     rec.update(provenance(cfg))
-    append_csv(resolve(RUNS), rec)
+    append_csv(resolve(runs_csv), rec)
     log.info("run %s: %s", run_id, json.dumps({k: rec.get(k) for k in
              ("status", "UB", "LB", "gap", "iterations", "beams", "t_wall")}, default=str))
     return rec
@@ -135,6 +181,7 @@ def main() -> None:
     ap.add_argument("--n", type=int, nargs="+", required=True)
     ap.add_argument("--time-limit", type=float, default=None, help="seconds (default: benders.time_limit)")
     ap.add_argument("--repeat", type=int, default=1, help="number of repeated runs per configuration")
+    ap.add_argument("--runs-csv", default=RUNS, help="output CSV (e.g. a separate file for test batches)")
     args = ap.parse_args()
     cfg = load_config()
     check_backend(cfg)
@@ -143,7 +190,7 @@ def main() -> None:
     for n in args.n:
         for v in args.variant:
             for rep in range(1, args.repeat + 1):
-                run_one(args.patient, v, n, cfg, tl, rep, log)
+                run_one(args.patient, v, n, cfg, tl, rep, log, args.runs_csv)
 
 
 if __name__ == "__main__":

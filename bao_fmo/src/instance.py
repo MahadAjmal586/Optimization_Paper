@@ -85,10 +85,13 @@ def objective_vector(oars: dict[str, tuple[np.ndarray, float]], PF: dict[str, fl
 
 
 def priority_weights(raw: RawDose, cfg: dict) -> dict[str, float]:
-    """PF_k: uniform by default; TROTS weights only when pf_source: trots (§3.6)."""
+    """PF_k: uniform by default; TROTS weights only when pf_source: trots (§3.6);
+    pf_source: custom takes model.pf_custom (G-1, clinical priorities; a modelling choice)."""
     src = cfg["model"]["pf_source"]
     if src == "uniform":
         return {k: float(cfg["model"]["pf_uniform"]) for k in raw.oars}
+    if src == "custom":
+        return {k: float(cfg["model"]["pf_custom"][k]) for k in raw.oars}
     if src == "trots":
         return {k: raw.trots_weights[k] for k in raw.oars}
     raise ValueError(f"unknown pf_source {src}")
@@ -102,7 +105,7 @@ def priority_weights(raw: RawDose, cfg: dict) -> dict[str, float]:
 class Block:
     """One constraint block of the compact form (3.5.1), physical units."""
     name: str
-    kind: str              # "target_lower" | "target_upper" | "oar_max" | "extra_max"
+    kind: str              # "target_lower" | "target_upper" | "oar_max" | "extra_max" | "hd" (G-2)
     A: sp.csr_matrix       # rows kept after reduction / sampling
     rhs: float
     rows: np.ndarray       # indices of the kept rows in the full matrix
@@ -203,6 +206,12 @@ def build_instance(raw: RawDose, cfg: dict, L: float, WL: float, L_2: float | No
         add_le(k, "oar_max", A, DL, may_sample=True)
     for k, (A, lim) in raw.extra_max.items():
         add_le(k, "extra_max", A, lim, may_sample=True)
+    hd = cfg["model"].get("high_dose") or {}
+    if hd.get("enabled"):
+        # G-2: rows D_v − s_v ≤ T_k for the voxels that CAN exceed T_k (exact: WL·rowsum > T_k);
+        # the excess variables s_v ≥ 0 are added in compact.py
+        for k, T_k in hd["threshold_Gy"].items():
+            add_le(k, "hd", raw.oars[k][0], float(T_k), may_sample=False)
 
     for key, v in red.items():
         log.info("reduction %-28s full=%6d after_exact=%6d kept=%6d (removed %.1f%%)", key,
@@ -229,6 +238,10 @@ def cache_key(source: Path, cfg: dict, L: float, WL: float, L_2: float | None) -
     params = {"L": float(L), "WL": float(WL), "L_2": None if L_2 is None else float(L_2), "reduction": cfg["reduction"], "sampling": cfg["sampling"],
               "data": {k: cfg["data"][k] for k in ("oar_names", "extra_max_structures", "extra_max_names")},
               "pf": [cfg["model"]["pf_source"], cfg["model"]["pf_uniform"]], "U_2": cfg["model"]["U_2"]}
+    if cfg["model"]["pf_source"] == "custom":           # G-1 / G-2 keys only when used: old cache keys unchanged
+        params["pf_custom"] = cfg["model"]["pf_custom"]
+    if (cfg["model"].get("high_dose") or {}).get("enabled"):
+        params["high_dose"] = cfg["model"]["high_dose"]
     h = hashlib.sha256((file_digest(source) + json.dumps(params, sort_keys=True)).encode())
     return h.hexdigest()[:16]
 

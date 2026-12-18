@@ -92,7 +92,12 @@ def build_compact(inst: Instance, cfg: dict) -> Compact:
     mode = cfg["model"]["objective"]
     A_parts, h_parts, A_blocks = [], [], []
     G_parts, q_parts, G_blocks = [], [], []
+    hd_rows, hd_w = [], []                       # G-2: (G row offset, n rows, objective weight per s_v)
+    hd = cfg["model"].get("high_dose") or {}
     for b in inst.blocks:
+        if b.kind == "hd":
+            hd_rows.append((sum(x.shape[0] for x in G_parts), b.A.shape[0]))
+            hd_w.append(hd["weight"] * inst.PF[b.name] / inst.M[b.name])
         M = b.A * s
         if b.kind == "target_lower":
             A_blocks.append((f"{b.kind}:{b.name}", sum(x.shape[0] for x in A_parts), 0))
@@ -104,15 +109,32 @@ def build_compact(inst: Instance, cfg: dict) -> Compact:
             q_parts.append(np.full(M.shape[0], b.rhs))
     A_blocks = _close(A_blocks, A_parts)
     G_blocks = _close(G_blocks, G_parts)
+    # V8 (#1): per-beamlet bounds from the pure dose rows (all G blocks except the G-2 excess rows)
+    wbound = (beamlet_bounds([M for (nm, _, _), M in zip(G_blocks, G_parts) if not nm.startswith("hd:")],
+                             [q for (nm, _, _), q in zip(G_blocks, q_parts) if not nm.startswith("hd:")])
+              if cfg["model"].get("beamlet_bounds") else None)
     A = sp.vstack(A_parts, format="csr")
     G = sp.vstack(G_parts, format="csr")
     h, q = np.concatenate(h_parts), np.concatenate(q_parts)
     c = inst.c * s
     gate = inst.beam_of_col.astype(int)
 
+    if hd_rows:
+        # G-2: excess variables s_v ≥ 0 (ungated, Gy): rows D_v·w − s_v ≤ T_k, objective
+        # + weight·PF_k/M_k Σ_v s_v = weight·PF_k·(mean dose excess over T_k, full voxel count)
+        n_s = sum(r for _, r in hd_rows)
+        rows = np.concatenate([np.arange(o, o + r) for o, r in hd_rows])
+        S = sp.csr_matrix((-np.ones(n_s), (rows, np.arange(n_s))), shape=(G.shape[0], n_s))
+        A = sp.hstack([A, sp.csr_matrix((A.shape[0], n_s))], format="csr")
+        G = sp.hstack([G, S], format="csr")
+        c = np.concatenate([c, np.concatenate([np.full(r, w) for (_, r), w in zip(hd_rows, hd_w)])])
+        gate = np.concatenate([gate, -np.ones(n_s, int)])
+
     if mode == "inf_norm":
         mu = cfg["model"]["mu"]
         D = sp.csr_matrix(inst.blocks[0].A) * s           # primary target rows (all kept)
+        if D.shape[1] < A.shape[1]:                        # G-2 excess columns present
+            D = sp.hstack([D, sp.csr_matrix((D.shape[0], A.shape[1] - D.shape[1]))], format="csr")
         ones = sp.csr_matrix(np.ones((D.shape[0], 1)))
         zA = sp.csr_matrix((A.shape[0], 1))
         zG = sp.csr_matrix((G.shape[0], 1))
@@ -129,7 +151,28 @@ def build_compact(inst: Instance, cfg: dict) -> Compact:
         raise ValueError(f"unknown objective mode {mode}")
 
     u = np.full(int((gate >= 0).sum()), 1.0 if scaled else inst.WL)
+    if wbound is not None:                       # gated columns are the n_w beamlet columns, in order
+        u = np.minimum(u, wbound[np.flatnonzero(gate >= 0)])
     return Compact(A, h, G, q, c, gate, u, inst.N, s, inst.n_w, A_blocks, G_blocks)
+
+
+def beamlet_bounds(G_parts: list, q_parts: list) -> np.ndarray:
+    """V8 (#1): a valid upper bound on every beamlet variable, implied by the ≤ dose rows.
+
+    Every row r of G is Σ_v G_rv x_v ≤ q_r with G ≥ 0 and x ≥ 0, so one beamlet alone gives
+    G_rv x_v ≤ q_r, i.e. x_v ≤ q_r / G_rv. Hence x_v ≤ min_r q_r / G_rv for every feasible x:
+    the linking row x_v ≤ u_v b_i may use u_v = min(WL-bound, this) without removing any
+    feasible plan (same feasible set, same Φ(b) for every b, same optimum). Rows dropped by
+    the exact reduction (§5.4) satisfy WL·rowsum ≤ q, so they never give a bound below WL.
+    Returns the bound per column of the parts (inf where no row limits the column)."""
+    G = sp.vstack(G_parts, format="csr")
+    q = np.concatenate(q_parts)
+    if G.nnz and G.data.min() < 0:
+        raise ValueError("beamlet_bounds needs nonnegative dose rows")
+    pos = q > 0                                  # q ≤ 0 rows would only tighten further; skip them
+    R = sp.diags(1.0 / q[pos]) @ G[pos]
+    colmax = np.asarray(R.max(axis=0).todense()).ravel()
+    return np.where(colmax > 0, 1.0 / np.where(colmax > 0, colmax, 1.0), np.inf)
 
 
 def _close(blocks: list[tuple[str, int, int]], parts: list) -> list[tuple[str, int, int]]:

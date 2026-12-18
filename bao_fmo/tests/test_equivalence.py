@@ -55,6 +55,9 @@ def test_all_variants_match_enumeration_and_monolithic(cfg, n):
                 v = cut.value(b)
                 if cut.is_optimality:
                     assert v <= phi + tol * max(1.0, abs(phi)), (variant, cut.kind, np.flatnonzero(b), v, phi)
+                elif cut.kind == "prune":       # V7 (I-2): may remove only b that cannot beat θ
+                    if phi < cut.provenance["theta"] - tol * max(1.0, abs(phi)):
+                        assert v <= tol, (variant, cut.kind, np.flatnonzero(b), v, phi)
                 else:
                     assert v <= tol, (variant, cut.kind, np.flatnonzero(b), v)
         hist_lb = [h["LB"] for h in res.history]

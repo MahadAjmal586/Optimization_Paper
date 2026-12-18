@@ -10,11 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import scipy.sparse as sp
 
 from .compact import Compact
 from .validity import normalise_ray
 
-OPTIMALITY_KINDS = ("opt_classical", "opt_mw", "opt_papadakos", "opt_integer")
+OPTIMALITY_KINDS = ("opt_classical", "opt_mw", "opt_papadakos", "opt_integer", "opt_pareto")
 
 
 class CardinalityCutRefused(RuntimeError):
@@ -102,3 +103,60 @@ def cardinality_cut(bbar: np.ndarray, n: int, exact_cardinality: bool, provenanc
         raise CardinalityCutRefused(f"|supp(b̄)| = {int(bbar.sum())} ≠ n = {n}")
     g = -bbar.copy()                        # Σ_S b_i − (n − 1) ≤ 0  ⇔  (1 − n) − gᵀb ≤ 0 with g = −1_S
     return Cut("cardinality", 1.0 - n, g, int(bbar.sum()), bbar.copy(), provenance or {})
+
+
+def cover_cut(T: np.ndarray, kind: str, bbar: np.ndarray, provenance: dict | None = None) -> Cut:
+    """Beam-level covering cut (V7, I-1 / I-2):  Σ_{i∉T} b_i ≥ 1, i.e. no b with supp(b) ⊆ T.
+
+    kind "feas_cover": T is an INFEASIBLE beam set. Valid because opening beams only
+      enlarges the FMO feasible set (every linking row x_v ≤ u_v b_i is relaxed), so every
+      subset of an infeasible set is infeasible. This is the opposite direction of the
+      §4.8 counterexample, which shows that SUPERSETS of an infeasible set may be feasible
+      (and that Σ_{i∈S} b_i ≤ |S| − 1 is invalid in general).
+    kind "prune": Φ(b) ≥ θ for every b ⊆ T, with θ = UB − ε at creation (incumbent pruning,
+      Codato & Fischetti 2006 style). It removes only beam sets that cannot improve the
+      incumbent by more than ε, so the method stays exact up to the eps_gap tolerance.
+    Stored as constant − gᵀb ≤ 0 with constant = 1 and g = 1 on the complement of T."""
+    if kind not in ("feas_cover", "prune"):
+        raise ValueError(kind)
+    inT = np.zeros(np.asarray(bbar).size, bool)
+    inT[np.asarray(T, int)] = True
+    g = (~inT).astype(float)
+    return Cut(kind, 1.0, g, int(g.sum()), np.asarray(bbar, float).copy(),
+               {"T": np.flatnonzero(inT).tolist(), **(provenance or {})})
+
+
+def coverage_cuts(cp: Compact, n: int, max_rows: int, support_tol: float) -> tuple[list[Cut], dict]:
+    """V8 (#2): target coverage cuts, added to the master before the first iteration.
+
+    For a target lower-bound row j (A_j x ≥ h_j, A ≥ 0) the linking rows x_v ≤ u_v b_i give
+        h_j ≤ A_j x ≤ Σ_i K_ji b_i,   K_ji = Σ_{v∈P_i} A_jv u_v,
+    so every feasible beam set satisfies h_j − K_j b ≤ 0. This is the feasibility cut (3.5.7) of
+    the multipliers α = e_j, β = 0, γ = A_j (on the gated columns): Aᵀα − Gᵀβ − γ = 0 ≤ 0, so it
+    is a valid inequality for every b (Prop. 4.3), independent of any evaluated b̄.
+    Rows that no n-beam set can violate are redundant and skipped; of the rest, the `max_rows`
+    hardest rows (smallest best-case coverage with n beams) are kept. Stored normalised:
+    constant 1, g = K_j / h_j. Returns (cuts, stats)."""
+    rows = np.concatenate([np.arange(s, e) for nm, s, e in cp.A_blocks if nm.startswith("target_lower")]
+                          or [np.zeros(0, int)])
+    A = cp.A[rows]
+    ungated = np.setdiff1d(np.arange(cp.n_var), cp.gated)
+    if ungated.size:                                   # rows touching t / s columns are not pure dose rows
+        clean = np.asarray(abs(A[:, ungated]).sum(axis=1)).ravel() == 0
+        rows, A = rows[clean], A[clean]
+    h = cp.h[rows]
+    E = sp.csr_matrix((cp.u, (np.arange(cp.n_gated), cp.gate_of_gated)), shape=(cp.n_gated, cp.N))
+    K = np.asarray((A[:, cp.gated] @ E).todense())     # rows × N, K_ji
+    Ks = np.sort(K, axis=1)
+    worst = Ks[:, :n].sum(axis=1)                      # the weakest n-beam set
+    best = Ks[:, -n:].sum(axis=1)                      # the strongest n-beam set
+    useful = np.flatnonzero((worst < h * (1 - 1e-9)) & (h > 0))
+    keep = useful[np.argsort(best[useful] / h[useful])][:max_rows]
+    cuts = []
+    for j in keep:
+        g = K[j] / h[j]
+        cuts.append(Cut("feas_coverage", 1.0, g, support_size(g, support_tol), np.zeros(cp.N),
+                        {"row": int(rows[j])}))
+    stats = {"coverage_rows": int(rows.size), "coverage_useful": int(useful.size), "coverage_added": len(cuts),
+             "coverage_min_margin": float(best[keep[0]] / h[keep[0]]) if keep.size else None}
+    return cuts, stats
